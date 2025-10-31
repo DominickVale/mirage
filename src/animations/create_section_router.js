@@ -10,7 +10,75 @@ export const createSectionRouter = ({
   let currentSection = 'hero';
   let isAnimating = false;
   let lastScrollTime = 0;
-  const scrollDebounce = 1000;
+  const scrollDebounce = 650;
+
+  const pendingCalls = new Set();
+  let releaseCall = null;
+  let activeEndTime = 0;
+  let queuedSection = null;
+
+  const schedule = (delay, callback) => {
+    if (delay <= 0) {
+      callback();
+      return null;
+    }
+
+    const delayedCall = gsap.delayedCall(delay, () => {
+      pendingCalls.delete(delayedCall);
+      callback();
+    });
+
+    pendingCalls.add(delayedCall);
+    return delayedCall;
+  };
+
+  const clearPendingCalls = () => {
+    pendingCalls.forEach((call) => call.kill());
+    pendingCalls.clear();
+  };
+
+  const timelineDuration = (timeline) => timeline?.duration?.() ?? 0;
+
+  const restartTimeline = (timeline) => {
+    if (!timeline) {
+      return 0;
+    }
+
+    timeline.restart();
+    return timelineDuration(timeline);
+  };
+
+  const scheduleTimeline = (timeline, delay = 0) => {
+    if (!timeline) {
+      return 0;
+    }
+
+    schedule(delay, () => timeline.restart());
+    return delay + timelineDuration(timeline);
+  };
+
+  const releaseAnimation = () => {
+    if (releaseCall) {
+      pendingCalls.delete(releaseCall);
+      releaseCall = null;
+    }
+
+    isAnimating = false;
+    lastScrollTime = Date.now();
+
+    if (queuedSection) {
+      const target = queuedSection;
+      queuedSection = null;
+      goToSection(target, { force: true });
+    }
+  };
+
+  const beginAnimationWindow = (duration) => {
+    releaseAnimation();
+    isAnimating = true;
+    activeEndTime = Date.now() + duration * 1000;
+    releaseCall = schedule(duration, releaseAnimation);
+  };
 
   const {
     heroContent,
@@ -62,129 +130,162 @@ export const createSectionRouter = ({
     resetFooterStates,
   } = resetters;
 
-  const { playOnce, playLoop } = videoRouter;
+  const { playOnce, playLoop, durationFor, hideCurrent } = videoRouter;
 
-  const goToSection = (sectionName) => {
+  const getClipDuration = (name) => (typeof durationFor === 'function' ? durationFor(name) : 0);
+
+  const schedulePlayOnce = (name, nextName, delay = 0) => {
+    const total = delay + getClipDuration(name);
+    schedule(delay, () => playOnce(name, nextName));
+    return total;
+  };
+
+  const goToSection = (sectionName, { force = false } = {}) => {
+    if (!force && sectionName === currentSection) {
+      return;
+    }
+
+    if (!force && isAnimating) {
+      const remaining = activeEndTime - Date.now();
+      if (remaining <= 1000) {
+        queuedSection = sectionName;
+      }
+      return;
+    }
+
     const now = Date.now();
-
-    if (now - lastScrollTime < scrollDebounce) {
+    if (!force && now - lastScrollTime < scrollDebounce) {
       return;
     }
 
-    if (isAnimating || currentSection === sectionName) {
-      return;
-    }
+    clearPendingCalls();
 
     const previousSection = currentSection;
     lastScrollTime = now;
     isAnimating = true;
     currentSection = sectionName;
+    queuedSection = null;
+
+    let lockDuration = 0.3;
 
     if (sectionName === 'hero') {
       if (previousSection === 'mint') {
-        mintOutTl.restart();
-        mintNavOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(mintOutTl));
+        lockDuration = Math.max(lockDuration, restartTimeline(mintNavOutTl));
         resetHeroStates();
-        heroVideoXPercentInTl.restart();
-        gsap.delayedCall(1, () => heroInTl.restart());
-        playOnce('mintToHero', 'heroLoop');
+        lockDuration = Math.max(lockDuration, restartTimeline(heroVideoXPercentInTl));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(heroInTl, 1));
+        lockDuration = Math.max(lockDuration, playOnce('mintToHero', 'heroLoop') ?? getClipDuration('mintToHero'));
       } else {
         resetPreloadStates();
-        preloadTl.restart();
-        playLoop('heroLoop');
+        lockDuration = Math.max(lockDuration, restartTimeline(preloadTl));
+        lockDuration = Math.max(lockDuration, playLoop('heroLoop'));
       }
     } else if (sectionName === 'mint') {
       if (previousSection === 'hero') {
-        heroOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(heroOutTl));
         resetMintStates();
-        mintNavInTl.restart();
-        mintAnimTl.restart();
-        gsap.delayedCall(1.5, () => mintInTl.restart());
-        playOnce('heroToMint', 'mintLoop');
+        lockDuration = Math.max(lockDuration, restartTimeline(mintNavInTl));
+        lockDuration = Math.max(lockDuration, restartTimeline(mintAnimTl));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(mintInTl, 1.5));
+        lockDuration = Math.max(lockDuration, playOnce('heroToMint', 'mintLoop') ?? getClipDuration('heroToMint'));
       } else if (previousSection === 'earn') {
-        earnOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(earnOutTl));
         resetMintStates();
-        playOnce('earnToMint', 'mintLoop');
-        gsap.delayedCall(1.5, () => mintInTl.restart());
+        lockDuration = Math.max(lockDuration, playOnce('earnToMint', 'mintLoop') ?? getClipDuration('earnToMint'));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(mintInTl, 1.5));
       } else {
-        playLoop('mintLoop');
+        lockDuration = Math.max(lockDuration, playLoop('mintLoop'));
       }
     } else if (sectionName === 'earn') {
       if (previousSection === 'mint') {
-        mintOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(mintOutTl));
         resetEarnStates();
-        gsap.delayedCall(1, () => earnInTl.restart());
-        playOnce('mintToEarn', 'earnLoop');
+        lockDuration = Math.max(lockDuration, scheduleTimeline(earnInTl, 1));
+        lockDuration = Math.max(lockDuration, playOnce('mintToEarn', 'earnLoop') ?? getClipDuration('mintToEarn'));
       } else if (previousSection === 'trade') {
-        tradeOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(tradeOutTl));
         resetEarnStates();
-        gsap.delayedCall(1, () => earnInTl.restart());
-        playOnce('tradeToEarn', 'earnLoop');
+        lockDuration = Math.max(lockDuration, scheduleTimeline(earnInTl, 1));
+        lockDuration = Math.max(lockDuration, playOnce('tradeToEarn', 'earnLoop') ?? getClipDuration('tradeToEarn'));
       } else {
-        playLoop('earnLoop');
+        lockDuration = Math.max(lockDuration, playLoop('earnLoop'));
       }
     } else if (sectionName === 'trade') {
       if (previousSection === 'earn') {
-        earnOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(earnOutTl));
         resetTradeStates();
-        gsap.delayedCall(1, () => tradeInTl.restart());
-        playOnce('earnToTrade', 'tradeLoop');
+        lockDuration = Math.max(lockDuration, scheduleTimeline(tradeInTl, 1));
+        lockDuration = Math.max(lockDuration, playOnce('earnToTrade', 'tradeLoop') ?? getClipDuration('earnToTrade'));
       } else if (previousSection === 'built') {
-        builtOutTl.restart();
-        gsap.delayedCall(0.25, () => builtBgOutTl.restart());
-        builtNavOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(builtOutTl));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(builtBgOutTl, 0.25));
+        lockDuration = Math.max(lockDuration, restartTimeline(builtNavOutTl));
         resetTradeStates();
-        gsap.delayedCall(0.5, () => heroBgInTl.restart());
-        gsap.delayedCall(2, () => tradeInTl.restart());
-        gsap.delayedCall(1, () => playOnce('builtToTrade', 'tradeLoop'));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(heroBgInTl, 0.5));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(tradeInTl, 2));
+        lockDuration = Math.max(lockDuration, schedulePlayOnce('builtToTrade', 'tradeLoop', 1));
       } else {
-        playLoop('tradeLoop');
+        lockDuration = Math.max(lockDuration, playLoop('tradeLoop'));
       }
     } else if (sectionName === 'built') {
       if (previousSection === 'trade') {
-        tradeOutTl.restart();
-        gsap.delayedCall(1, () => heroBgOutTl.restart());
+        lockDuration = Math.max(lockDuration, restartTimeline(tradeOutTl));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(heroBgOutTl, 1));
         resetBuiltStates();
-        gsap.delayedCall(1, () => builtNavInTl.restart());
-        gsap.delayedCall(1.25, () => builtBgInTl.restart());
-        gsap.delayedCall(1.5, () => builtInTl.restart());
-        playOnce('tradeToBuilt');
+        lockDuration = Math.max(lockDuration, scheduleTimeline(builtNavInTl, 1));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(builtBgInTl, 1.25));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(builtInTl, 1.5));
+        lockDuration = Math.max(lockDuration, playOnce('tradeToBuilt') ?? getClipDuration('tradeToBuilt'));
+        const tradeToBuiltDuration = getClipDuration('tradeToBuilt');
+        if (tradeToBuiltDuration > 0) {
+          schedule(tradeToBuiltDuration, () => hideCurrent?.());
+        } else {
+          hideCurrent?.();
+        }
       } else if (previousSection === 'community') {
-        communityOutTl.restart();
-        gsap.delayedCall(0.3, () => communityBgOutTl.restart());
+        lockDuration = Math.max(lockDuration, restartTimeline(communityOutTl));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(communityBgOutTl, 0.3));
         resetBuiltStates();
-        gsap.delayedCall(1.6, () => builtInTl.restart());
-        gsap.delayedCall(1.2, () => builtBgInTl.restart());
+        lockDuration = Math.max(lockDuration, scheduleTimeline(builtBgInTl, 1.2));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(builtInTl, 1.6));
+        hideCurrent?.();
       }
     } else if (sectionName === 'community') {
       if (previousSection === 'built') {
-        builtOutTl.restart();
-        gsap.delayedCall(0.25, () => builtBgOutTl.restart());
+        lockDuration = Math.max(lockDuration, restartTimeline(builtOutTl));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(builtBgOutTl, 0.25));
         resetCommunityStates();
-        gsap.delayedCall(0.75, () => communityBgInTl.restart());
-        gsap.delayedCall(1.25, () => communityInTl.restart());
+        lockDuration = Math.max(lockDuration, scheduleTimeline(communityBgInTl, 0.75));
+        lockDuration = Math.max(lockDuration, scheduleTimeline(communityInTl, 1.25));
+        hideCurrent?.();
       } else if (previousSection === 'footer') {
-        footerOutTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(footerOutTl));
       }
     } else if (sectionName === 'footer') {
       if (previousSection === 'community') {
-        footerInTl.restart();
+        lockDuration = Math.max(lockDuration, restartTimeline(footerInTl));
+        if (typeof hideCurrent === 'function') {
+          hideCurrent();
+        }
       }
     }
 
+    const scrollDuration = 0.6;
+    lockDuration = Math.max(lockDuration, scrollDuration);
+
     gsap.to(window, {
-      duration: 0.6,
+      duration: scrollDuration,
       ease: 'ease',
       scrollTo: `#${sectionName}`,
-      onComplete: () => {
-        isAnimating = false;
-      },
     });
+
+    beginAnimationWindow(lockDuration + 0.1);
   };
 
   const observer = Observer.create({
     target: window,
-    type: 'wheel,touch,scroll,pointer',
+    type: 'wheel,touch',
     onUp: () => {
       const index = sections.indexOf(currentSection);
       if (index > 0) {
@@ -202,6 +303,7 @@ export const createSectionRouter = ({
   });
 
   const cleanup = () => {
+    clearPendingCalls();
     observer.kill();
   };
 

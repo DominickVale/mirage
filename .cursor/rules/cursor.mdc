@@ -1,0 +1,4 @@
+---
+alwaysApply: true
+---
+Do not build the project after implementing a feature.
