@@ -2,25 +2,62 @@ const noop = () => {};
 
 const FALLBACK_DURATION = 1.6;
 
-const onFirstDecoded = (video, callback) => {
-  if (typeof video?.requestVideoFrameCallback === 'function') {
-    video.requestVideoFrameCallback(() => callback());
-    return;
-  }
-
-  const handleTimeUpdate = () => {
-    video.removeEventListener('timeupdate', handleTimeUpdate);
-    callback();
-  };
-
-  video.addEventListener('timeupdate', handleTimeUpdate, { once: true });
-};
-
 const ensureSrcLoaded = (video) => {
   if (video && video.dataset && video.dataset.src && !video.src) {
     video.src = video.dataset.src;
     video.load();
   }
+};
+
+/**
+ * Resets a video clip to the beginning and waits for the seek to complete.
+ * This ensures the video is ready to play from frame 0.
+ */
+const resetClipToStart = (clip) => {
+  return new Promise((resolve) => {
+    // If already at start, resolve immediately
+    if (clip.currentTime < 0.1 && !clip.ended) {
+      resolve();
+      return;
+    }
+
+    const onSeeked = () => {
+      clip.removeEventListener('seeked', onSeeked);
+      resolve();
+    };
+
+    clip.addEventListener('seeked', onSeeked, { once: true });
+    clip.currentTime = 0;
+
+    // Fallback timeout in case seeked doesn't fire
+    setTimeout(() => {
+      clip.removeEventListener('seeked', onSeeked);
+      resolve();
+    }, 100);
+  });
+};
+
+/**
+ * Waits for the first video frame to be decoded and ready to display.
+ */
+const waitForFirstFrame = (clip) => {
+  return new Promise((resolve) => {
+    if (typeof clip.requestVideoFrameCallback === 'function') {
+      clip.requestVideoFrameCallback(() => resolve());
+    } else {
+      const handleTimeUpdate = () => {
+        clip.removeEventListener('timeupdate', handleTimeUpdate);
+        resolve();
+      };
+      clip.addEventListener('timeupdate', handleTimeUpdate, { once: true });
+
+      // Fallback timeout
+      setTimeout(() => {
+        clip.removeEventListener('timeupdate', handleTimeUpdate);
+        resolve();
+      }, 100);
+    }
+  });
 };
 
 export const createVideoRouter = ({ gsap, elements }) => {
@@ -112,95 +149,217 @@ export const createVideoRouter = ({ gsap, elements }) => {
     };
   }
 
+  // Current visible clip
   let currentClip = null;
-  let sequenceId = 0;
+  // Sequence ID incremented on each NEW user-initiated transition (not on follow-up chains)
+  let commandSeq = 0;
 
-  const swapTo = (name) => {
+  /**
+   * Hides and resets a clip so it's ready for future use.
+   */
+  const hideAndResetClip = (clip) => {
+    if (!clip) {
+      return;
+    }
+    clip.onended = null;
+    clip.pause();
+    gsap.set(clip, { opacity: 0 });
+    // Reset to start for next use - don't await, just fire and forget
+    clip.currentTime = 0;
+  };
+
+  /**
+   * Core swap function that handles showing a new clip and hiding the old one.
+   * @param {string} name - Clip name
+   * @param {number} seq - The command sequence this swap belongs to
+   * @returns {{ clip: HTMLVideoElement | null, ready: Promise<boolean> }}
+   */
+  const swapTo = (name, seq) => {
     const clip = clips[name];
     if (!clip) {
-      return null;
+      return { clip: null, ready: Promise.resolve(false) };
     }
 
+    // Same clip already current - just ensure it's playing
     if (clip === currentClip) {
       if (clip.paused) {
         clip.play().catch(() => {});
       }
-      return clip;
+      return { clip, ready: Promise.resolve(true) };
     }
 
     ensureSrcLoaded(clip);
 
+    // Prepare clip invisibly
+    clip.pause();
     gsap.set(clip, { opacity: 0 });
-    if (typeof clip.fastSeek === 'function') {
-      clip.fastSeek(0);
-    } else {
-      clip.currentTime = 0.001;
-    }
 
-    clip.play().catch(() => {});
+    // Create a promise that resolves when the clip is ready to show
+    const ready = (async () => {
+      // First, reset the clip to the start and wait for seek to complete
+      await resetClipToStart(clip);
 
-    onFirstDecoded(clip, () => {
+      // Check if command was superseded during the seek
+      if (commandSeq !== seq) {
+        hideAndResetClip(clip);
+        return false;
+      }
+
+      // Start playing (still invisible)
+      clip.play().catch(() => {});
+
+      // Wait for the first frame to be decoded
+      await waitForFirstFrame(clip);
+
+      // Check again if command was superseded during frame decode
+      if (commandSeq !== seq) {
+        hideAndResetClip(clip);
+        return false;
+      }
+
+      // Show the new clip
       gsap.set(clip, { opacity: 1 });
 
+      // Hide and reset the old clip
       if (currentClip && currentClip !== clip) {
-        currentClip.onended = null;
-        currentClip.pause();
-        gsap.set(currentClip, { opacity: 0 });
+        hideAndResetClip(currentClip);
       }
 
       currentClip = clip;
-    });
+      return true;
+    })();
 
-    return clip;
+    return { clip, ready };
   };
 
   const playOnce = (name, thenName = null) => {
-    const clip = swapTo(name);
+    // Increment command sequence - this invalidates any pending transitions from previous commands
+    const seq = ++commandSeq;
+
+    const { clip, ready } = swapTo(name, seq);
     if (!clip) {
       return;
     }
 
-    const token = ++sequenceId;
     clip.loop = false;
-    clip.onended = () => {
-      if (sequenceId !== token) {
-        return;
-      }
-      clip.onended = null;
-      if (!thenName) {
+
+    // Track if the clip has been committed (shown on screen)
+    let committed = false;
+    // Track if the video has ended
+    let ended = false;
+
+    const triggerChain = () => {
+      if (!thenName || commandSeq !== seq) {
         return;
       }
 
       if (thenName.endsWith('Loop')) {
-        playLoop(thenName);
+        playLoopInternal(thenName, seq);
+      } else {
+        playOnceInternal(thenName, null, seq);
+      }
+    };
+
+    // When ready resolves, mark as committed
+    ready.then((success) => {
+      if (!success) {
+        return;
+      }
+      committed = true;
+
+      // If video already ended while we were waiting for decode, trigger chain now
+      if (ended) {
+        triggerChain();
+      }
+    });
+
+    clip.onended = () => {
+      // Check if this command is still valid
+      if (commandSeq !== seq) {
         return;
       }
 
-      playOnce(thenName);
+      clip.onended = null;
+      ended = true;
+
+      // Only chain if already committed (shown on screen)
+      // If not committed yet, the ready.then will trigger the chain
+      if (committed) {
+        triggerChain();
+      }
+    };
+
+    return durationFor(name);
+  };
+
+  // Internal playOnce that doesn't increment commandSeq (for chaining)
+  const playOnceInternal = (name, thenName, seq) => {
+    const { clip, ready } = swapTo(name, seq);
+    if (!clip) {
+      return;
+    }
+
+    clip.loop = false;
+
+    let committed = false;
+    let ended = false;
+
+    const triggerChain = () => {
+      if (!thenName || commandSeq !== seq) {
+        return;
+      }
+      if (thenName.endsWith('Loop')) {
+        playLoopInternal(thenName, seq);
+      } else {
+        playOnceInternal(thenName, null, seq);
+      }
+    };
+
+    ready.then((success) => {
+      if (!success) {
+        return;
+      }
+      committed = true;
+      if (ended) {
+        triggerChain();
+      }
+    });
+
+    clip.onended = () => {
+      if (commandSeq !== seq) {
+        return;
+      }
+      clip.onended = null;
+      ended = true;
+      if (committed) {
+        triggerChain();
+      }
     };
 
     return durationFor(name);
   };
 
   const playLoop = (name) => {
-    sequenceId += 1;
-    swapTo(name);
-    const clip = clips[name];
+    // Increment command sequence for user-initiated loop
+    const seq = ++commandSeq;
+    playLoopInternal(name, seq);
+    return 0;
+  };
+
+  // Internal playLoop that doesn't increment commandSeq (for chaining)
+  const playLoopInternal = (name, seq) => {
+    const { clip } = swapTo(name, seq);
     if (clip) {
       clip.loop = true;
       clip.onended = null;
     }
-
-    return 0;
   };
 
   const hideCurrent = () => {
     if (!currentClip) {
       return;
     }
-
-    currentClip.pause();
-    gsap.set(currentClip, { opacity: 0 });
+    hideAndResetClip(currentClip);
     currentClip = null;
   };
 
@@ -235,4 +394,3 @@ export const createVideoRouter = ({ gsap, elements }) => {
     hideCurrent,
   };
 };
-
