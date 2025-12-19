@@ -146,6 +146,8 @@ export const createVideoRouter = ({ gsap, elements }) => {
       playLoop: noop,
       resetVideoStates: noop,
       resetAnimStates: noop,
+      setPlaybackRate: noop,
+      isInTransition: () => false,
     };
   }
 
@@ -153,6 +155,10 @@ export const createVideoRouter = ({ gsap, elements }) => {
   let currentClip = null;
   // Sequence ID incremented on each NEW user-initiated transition (not on follow-up chains)
   let commandSeq = 0;
+  // Track if we're currently in a transition (non-loop) clip
+  let inTransition = false;
+  // Current playback rate
+  let currentRate = 1;
 
   /**
    * Hides and resets a clip so it's ready for future use.
@@ -163,10 +169,27 @@ export const createVideoRouter = ({ gsap, elements }) => {
     }
     clip.onended = null;
     clip.pause();
+    clip.playbackRate = 1; // Reset to normal speed
     gsap.set(clip, { opacity: 0 });
     // Reset to start for next use - don't await, just fire and forget
     clip.currentTime = 0;
   };
+
+  /**
+   * Sets the playback rate for the current clip.
+   * @param {number} rate - Playback rate (1 = normal, 2 = 2x speed, etc.)
+   */
+  const setPlaybackRate = (rate) => {
+    currentRate = rate;
+    if (currentClip) {
+      currentClip.playbackRate = rate;
+    }
+  };
+
+  /**
+   * Returns true if currently playing a transition (non-loop) clip.
+   */
+  const isInTransition = () => inTransition;
 
   /**
    * Core swap function that handles showing a new clip and hiding the old one.
@@ -205,6 +228,9 @@ export const createVideoRouter = ({ gsap, elements }) => {
         return false;
       }
 
+      // Apply current playback rate
+      clip.playbackRate = currentRate;
+
       // Start playing (still invisible)
       clip.play().catch(() => {});
 
@@ -235,6 +261,7 @@ export const createVideoRouter = ({ gsap, elements }) => {
   const playOnce = (name, thenName = null) => {
     // Increment command sequence - this invalidates any pending transitions from previous commands
     const seq = ++commandSeq;
+    inTransition = true;
 
     const { clip, ready } = swapTo(name, seq);
     if (!clip) {
@@ -294,6 +321,7 @@ export const createVideoRouter = ({ gsap, elements }) => {
 
   // Internal playOnce that doesn't increment commandSeq (for chaining)
   const playOnceInternal = (name, thenName, seq) => {
+    inTransition = true;
     const { clip, ready } = swapTo(name, seq);
     if (!clip) {
       return;
@@ -348,6 +376,7 @@ export const createVideoRouter = ({ gsap, elements }) => {
 
   // Internal playLoop that doesn't increment commandSeq (for chaining)
   const playLoopInternal = (name, seq) => {
+    inTransition = false; // Loop means transition is complete
     const { clip } = swapTo(name, seq);
     if (clip) {
       clip.loop = true;
@@ -361,6 +390,7 @@ export const createVideoRouter = ({ gsap, elements }) => {
     }
     hideAndResetClip(currentClip);
     currentClip = null;
+    inTransition = false;
   };
 
   const resetVideoStates = () => {
@@ -392,5 +422,7 @@ export const createVideoRouter = ({ gsap, elements }) => {
     resetAnimStates,
     durationFor,
     hideCurrent,
+    setPlaybackRate,
+    isInTransition,
   };
 };
