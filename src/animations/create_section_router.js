@@ -10,23 +10,12 @@ export const createSectionRouter = ({
   let currentSection = 'hero';
   let isAnimating = false;
   let lastScrollTime = 0;
-  const scrollDebounce = typeof window.config?.sectionScrollDelay === 'number' 
-    ? window.config.sectionScrollDelay 
-    : 650;
+  const scrollDebounce = 650;
 
   const pendingCalls = new Set();
   let releaseCall = null;
   let activeEndTime = 0;
-
-  // Speed control state (only enabled if window.config.impatientScrollGracePeriod is set)
-  const NORMAL_SPEED = 1;
-  const FAST_SPEED = 2;
-  const SPEED_RESET_DELAY = 1500; // 1.5 seconds after stopping scroll
-  const impatientScrollEnabled = typeof window.config?.impatientScrollGracePeriod === 'number';
-  const SCROLL_GRACE_PERIOD = impatientScrollEnabled ? window.config.impatientScrollGracePeriod : 0;
-  let speedResetTimeout = null;
-  let currentSpeed = NORMAL_SPEED;
-  let animationStartTime = 0; // When the current animation started
+  let queuedSection = null;
 
   const schedule = (delay, callback) => {
     if (delay <= 0) {
@@ -68,58 +57,6 @@ export const createSectionRouter = ({
     return delay + timelineDuration(timeline);
   };
 
-  /**
-   * Sets the speed for both video and GSAP animations.
-   */
-  const setSpeed = (speed) => {
-    if (currentSpeed === speed) {
-      return;
-    }
-
-    currentSpeed = speed;
-
-    // Speed up video playback
-    if (typeof videoRouter.setPlaybackRate === 'function') {
-      videoRouter.setPlaybackRate(speed);
-    }
-
-    // Speed up GSAP global timeline (affects all animations)
-    gsap.globalTimeline.timeScale(speed);
-  };
-
-  /**
-   * Resets speed to normal after a delay.
-   */
-  const scheduleSpeedReset = () => {
-    if (speedResetTimeout) {
-      clearTimeout(speedResetTimeout);
-    }
-
-    speedResetTimeout = setTimeout(() => {
-      setSpeed(NORMAL_SPEED);
-      speedResetTimeout = null;
-    }, SPEED_RESET_DELAY);
-  };
-
-  /**
-   * Called when user scrolls during animation (after grace period) - speeds things up.
-   * Only active if window.config.impatientScrollGracePeriod is set.
-   */
-  const onImpatientScroll = () => {
-    if (!impatientScrollEnabled) {
-      return;
-    }
-
-    // Only speed up if we're past the grace period (not the initial swipe that started the animation)
-    const timeSinceAnimationStart = Date.now() - animationStartTime;
-    if (timeSinceAnimationStart < SCROLL_GRACE_PERIOD) {
-      return;
-    }
-
-    setSpeed(FAST_SPEED);
-    scheduleSpeedReset();
-  };
-
   const releaseAnimation = () => {
     if (releaseCall) {
       pendingCalls.delete(releaseCall);
@@ -127,20 +64,18 @@ export const createSectionRouter = ({
     }
 
     isAnimating = false;
-    // Don't set lastScrollTime here - it would block immediate scrolling after animation ends
+    lastScrollTime = Date.now();
 
-    // Reset speed when animation completes
-    setSpeed(NORMAL_SPEED);
-    if (speedResetTimeout) {
-      clearTimeout(speedResetTimeout);
-      speedResetTimeout = null;
+    if (queuedSection) {
+      const target = queuedSection;
+      queuedSection = null;
+      goToSection(target, { force: true });
     }
   };
 
   const beginAnimationWindow = (duration) => {
     releaseAnimation();
     isAnimating = true;
-    animationStartTime = Date.now(); // Record when this animation started
     activeEndTime = Date.now() + duration * 1000;
     releaseCall = schedule(duration, releaseAnimation);
   };
@@ -211,8 +146,10 @@ export const createSectionRouter = ({
     }
 
     if (!force && isAnimating) {
-      // User is scrolling during animation - check if we should speed up
-      onImpatientScroll();
+      const remaining = activeEndTime - Date.now();
+      if (remaining <= 1000) {
+        queuedSection = sectionName;
+      }
       return;
     }
 
@@ -227,6 +164,7 @@ export const createSectionRouter = ({
     lastScrollTime = now;
     isAnimating = true;
     currentSection = sectionName;
+    queuedSection = null;
 
     let lockDuration = 0.3;
 
@@ -367,10 +305,6 @@ export const createSectionRouter = ({
   const cleanup = () => {
     clearPendingCalls();
     observer.kill();
-    if (speedResetTimeout) {
-      clearTimeout(speedResetTimeout);
-    }
-    setSpeed(NORMAL_SPEED);
   };
 
   const setInitialState = () => {
@@ -391,3 +325,4 @@ export const createSectionRouter = ({
     sections,
   };
 };
+
