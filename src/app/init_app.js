@@ -66,7 +66,14 @@ export const initApp = () => {
 
   sectionRouter.setInitialState();
 
+  // Start preload animation immediately for responsiveness
   timelines.preloadTl.play();
+  
+  // Preload all videos in background for seamless transitions
+  // The preload video plays first, giving time for other videos to buffer
+  videoRouter.preloadAllVideos?.();
+  
+  // Start the preload -> hero transition after a delay
   gsap.delayedCall(1, () => videoRouter.playOnce?.('preload', 'heroLoop'));
 
   gsap.set(window, { scrollTo: 0 });

@@ -2,64 +2,15 @@ const noop = () => {};
 
 const FALLBACK_DURATION = 1.6;
 
-const ensureSrcLoaded = (video) => {
-  if (video && video.dataset && video.dataset.src && !video.src) {
-    video.src = video.dataset.src;
-    video.load();
-  }
-};
-
 /**
- * Resets a video clip to the beginning and waits for the seek to complete.
- * This ensures the video is ready to play from frame 0.
+ * Video Router with optimized seamless transitions.
+ * 
+ * Key performance optimizations:
+ * 1. All videos are preloaded and buffered upfront
+ * 2. Videos are kept "warm" (at frame 0, ready to play)
+ * 3. Instant swap - new clip plays immediately, opacity swap is synchronous
+ * 4. Background warming - clips are reset after use in background
  */
-const resetClipToStart = (clip) => {
-  return new Promise((resolve) => {
-    // If already at start, resolve immediately
-    if (clip.currentTime < 0.1 && !clip.ended) {
-      resolve();
-      return;
-    }
-
-    const onSeeked = () => {
-      clip.removeEventListener('seeked', onSeeked);
-      resolve();
-    };
-
-    clip.addEventListener('seeked', onSeeked, { once: true });
-    clip.currentTime = 0;
-
-    // Fallback timeout in case seeked doesn't fire
-    setTimeout(() => {
-      clip.removeEventListener('seeked', onSeeked);
-      resolve();
-    }, 100);
-  });
-};
-
-/**
- * Waits for the first video frame to be decoded and ready to display.
- */
-const waitForFirstFrame = (clip) => {
-  return new Promise((resolve) => {
-    if (typeof clip.requestVideoFrameCallback === 'function') {
-      clip.requestVideoFrameCallback(() => resolve());
-    } else {
-      const handleTimeUpdate = () => {
-        clip.removeEventListener('timeupdate', handleTimeUpdate);
-        resolve();
-      };
-      clip.addEventListener('timeupdate', handleTimeUpdate, { once: true });
-
-      // Fallback timeout
-      setTimeout(() => {
-        clip.removeEventListener('timeupdate', handleTimeUpdate);
-        resolve();
-      }, 100);
-    }
-  });
-};
-
 export const createVideoRouter = ({ gsap, elements }) => {
   const {
     preloadAnim,
@@ -94,6 +45,8 @@ export const createVideoRouter = ({ gsap, elements }) => {
   };
 
   const durations = new Map();
+  // Track which clips are "warm" (at frame 0, ready to play instantly)
+  const warmClips = new Set();
 
   const trackClipDuration = (name, clip) => {
     if (!clip) {
@@ -146,38 +99,86 @@ export const createVideoRouter = ({ gsap, elements }) => {
       playLoop: noop,
       resetVideoStates: noop,
       resetAnimStates: noop,
+      preloadAllVideos: () => Promise.resolve(),
     };
   }
 
   // Current visible clip
   let currentClip = null;
-  // Sequence ID incremented on each NEW user-initiated transition (not on follow-up chains)
+  // Sequence ID incremented on each NEW user-initiated transition
   let commandSeq = 0;
 
   /**
-   * Hides and resets a clip so it's ready for future use.
+   * Warm up a clip - reset to frame 0 and pause, ready for instant playback.
+   * This is done in background without blocking.
    */
-  const hideAndResetClip = (clip) => {
+  const warmUpClip = (clip, name) => {
+    if (!clip || warmClips.has(name)) {
+      return;
+    }
+
+    // Don't warm up if it's the current playing clip
+    if (clip === currentClip) {
+      return;
+    }
+
+    clip.pause();
+    clip.currentTime = 0;
+    warmClips.add(name);
+  };
+
+  /**
+   * Warm up all non-playing clips in background.
+   * Called after transitions to keep everything ready.
+   */
+  const warmUpAllClips = () => {
+    Object.entries(clips).forEach(([name, clip]) => {
+      if (clip && clip !== currentClip) {
+        warmUpClip(clip, name);
+      }
+    });
+  };
+
+  /**
+   * Hides and warms a clip so it's ready for future use.
+   */
+  const hideAndWarmClip = (clip, name) => {
     if (!clip) {
       return;
     }
     clip.onended = null;
     clip.pause();
     gsap.set(clip, { opacity: 0 });
-    // Reset to start for next use - don't await, just fire and forget
+    // Warm up in background - reset to 0 for instant next play
     clip.currentTime = 0;
+    warmClips.add(name);
   };
 
   /**
-   * Core swap function that handles showing a new clip and hiding the old one.
-   * @param {string} name - Clip name
-   * @param {number} seq - The command sequence this swap belongs to
-   * @returns {{ clip: HTMLVideoElement | null, ready: Promise<boolean> }}
+   * Get clip name from clip element
    */
-  const swapTo = (name, seq) => {
+  const getClipName = (clip) => {
+    for (const [name, c] of Object.entries(clips)) {
+      if (c === clip) {
+        return name;
+      }
+    }
+    return null;
+  };
+
+  /**
+   * Instant swap - shows new clip immediately, hides old clip.
+   * No waiting for decode - the video is already buffered.
+   */
+  const instantSwapTo = (name, seq) => {
     const clip = clips[name];
     if (!clip) {
-      return { clip: null, ready: Promise.resolve(false) };
+      return null;
+    }
+
+    // Check if command was superseded
+    if (commandSeq !== seq) {
+      return null;
     }
 
     // Same clip already current - just ensure it's playing
@@ -185,173 +186,136 @@ export const createVideoRouter = ({ gsap, elements }) => {
       if (clip.paused) {
         clip.play().catch(() => {});
       }
-      return { clip, ready: Promise.resolve(true) };
+      return clip;
     }
 
-    ensureSrcLoaded(clip);
+    const oldClip = currentClip;
+    const oldClipName = oldClip ? getClipName(oldClip) : null;
 
-    // Prepare clip invisibly
-    clip.pause();
-    gsap.set(clip, { opacity: 0 });
+    // Check if clip is warm BEFORE marking as not warm
+    const isWarm = warmClips.has(name);
+    warmClips.delete(name);
 
-    // Create a promise that resolves when the clip is ready to show
-    const ready = (async () => {
-      // First, reset the clip to the start and wait for seek to complete
-      await resetClipToStart(clip);
+    // If the clip is not warm, ensure it's at start position
+    if (!isWarm && clip.currentTime > 0.05) {
+      clip.currentTime = 0;
+    }
 
-      // Check if command was superseded during the seek
-      if (commandSeq !== seq) {
-        hideAndResetClip(clip);
-        return false;
-      }
+    // Start playing immediately
+    clip.play().catch(() => {});
 
-      // Start playing (still invisible)
-      clip.play().catch(() => {});
+    // Instant opacity swap - synchronous, no waiting
+    gsap.set(clip, { opacity: 1 });
 
-      // Wait for the first frame to be decoded
-      await waitForFirstFrame(clip);
+    // Hide and warm the old clip
+    if (oldClip && oldClip !== clip) {
+      hideAndWarmClip(oldClip, oldClipName);
+    }
 
-      // Check again if command was superseded during frame decode
-      if (commandSeq !== seq) {
-        hideAndResetClip(clip);
-        return false;
-      }
+    currentClip = clip;
+    return clip;
+  };
 
-      // Show the new clip
-      gsap.set(clip, { opacity: 1 });
-
-      // Hide and reset the old clip
-      if (currentClip && currentClip !== clip) {
-        hideAndResetClip(currentClip);
-      }
-
-      currentClip = clip;
-      return true;
-    })();
-
-    return { clip, ready };
+  /**
+   * Proactively warm up clips that are likely to be needed next.
+   * This is called after transitions to ensure smooth subsequent swaps.
+   */
+  const warmUpLikelyNext = (currentName) => {
+    // Schedule warming in next frame to not block current operations
+    requestAnimationFrame(() => {
+      // Warm up all non-playing clips
+      Object.entries(clips).forEach(([clipName, clip]) => {
+        if (clip && clipName !== currentName && clip !== currentClip) {
+          warmUpClip(clip, clipName);
+        }
+      });
+    });
   };
 
   const playOnce = (name, thenName = null) => {
-    // Increment command sequence - this invalidates any pending transitions from previous commands
     const seq = ++commandSeq;
 
-    const { clip, ready } = swapTo(name, seq);
+    const clip = instantSwapTo(name, seq);
     if (!clip) {
-      return;
+      return 0;
     }
 
     clip.loop = false;
 
-    // Track if the clip has been committed (shown on screen)
-    let committed = false;
-    // Track if the video has ended
-    let ended = false;
+    // Proactively warm up other clips after this transition
+    warmUpLikelyNext(name);
 
-    const triggerChain = () => {
-      if (!thenName || commandSeq !== seq) {
-        return;
-      }
-
-      if (thenName.endsWith('Loop')) {
-        playLoopInternal(thenName, seq);
-      } else {
-        playOnceInternal(thenName, null, seq);
-      }
-    };
-
-    // When ready resolves, mark as committed
-    ready.then((success) => {
-      if (!success) {
-        return;
-      }
-      committed = true;
-
-      // If video already ended while we were waiting for decode, trigger chain now
-      if (ended) {
-        triggerChain();
-      }
-    });
-
-    clip.onended = () => {
-      // Check if this command is still valid
-      if (commandSeq !== seq) {
-        return;
-      }
-
+    if (thenName) {
+      clip.onended = () => {
+        if (commandSeq !== seq) {
+          return;
+        }
+        clip.onended = null;
+        
+        if (thenName.endsWith('Loop')) {
+          playLoopInternal(thenName, seq);
+        } else {
+          playOnceInternal(thenName, null, seq);
+        }
+      };
+    } else {
       clip.onended = null;
-      ended = true;
-
-      // Only chain if already committed (shown on screen)
-      // If not committed yet, the ready.then will trigger the chain
-      if (committed) {
-        triggerChain();
-      }
-    };
+    }
 
     return durationFor(name);
   };
 
   // Internal playOnce that doesn't increment commandSeq (for chaining)
   const playOnceInternal = (name, thenName, seq) => {
-    const { clip, ready } = swapTo(name, seq);
+    const clip = instantSwapTo(name, seq);
     if (!clip) {
-      return;
+      return 0;
     }
 
     clip.loop = false;
+    
+    // Warm up other clips after chain transition
+    warmUpLikelyNext(name);
 
-    let committed = false;
-    let ended = false;
-
-    const triggerChain = () => {
-      if (!thenName || commandSeq !== seq) {
-        return;
-      }
-      if (thenName.endsWith('Loop')) {
-        playLoopInternal(thenName, seq);
-      } else {
-        playOnceInternal(thenName, null, seq);
-      }
-    };
-
-    ready.then((success) => {
-      if (!success) {
-        return;
-      }
-      committed = true;
-      if (ended) {
-        triggerChain();
-      }
-    });
-
-    clip.onended = () => {
-      if (commandSeq !== seq) {
-        return;
-      }
+    if (thenName) {
+      clip.onended = () => {
+        if (commandSeq !== seq) {
+          return;
+        }
+        clip.onended = null;
+        
+        if (thenName.endsWith('Loop')) {
+          playLoopInternal(thenName, seq);
+        } else {
+          playOnceInternal(thenName, null, seq);
+        }
+      };
+    } else {
       clip.onended = null;
-      ended = true;
-      if (committed) {
-        triggerChain();
-      }
-    };
+    }
 
     return durationFor(name);
   };
 
   const playLoop = (name) => {
-    // Increment command sequence for user-initiated loop
     const seq = ++commandSeq;
     playLoopInternal(name, seq);
+    
+    // Proactively warm up other clips after starting a loop
+    warmUpLikelyNext(name);
+    
     return 0;
   };
 
   // Internal playLoop that doesn't increment commandSeq (for chaining)
   const playLoopInternal = (name, seq) => {
-    const { clip } = swapTo(name, seq);
+    const clip = instantSwapTo(name, seq);
     if (clip) {
       clip.loop = true;
       clip.onended = null;
+      
+      // Warm up other clips when loop starts (internal chain)
+      warmUpLikelyNext(name);
     }
   };
 
@@ -359,7 +323,8 @@ export const createVideoRouter = ({ gsap, elements }) => {
     if (!currentClip) {
       return;
     }
-    hideAndResetClip(currentClip);
+    const name = getClipName(currentClip);
+    hideAndWarmClip(currentClip, name);
     currentClip = null;
   };
 
@@ -385,6 +350,50 @@ export const createVideoRouter = ({ gsap, elements }) => {
     gsap.set(preloadAnim, { opacity: 1 });
   };
 
+  /**
+   * Preload all videos and buffer them completely.
+   * Returns a promise that resolves when all videos are ready.
+   */
+  const preloadAllVideos = () => {
+    const clipEntries = Object.entries(clips).filter(([, clip]) => clip);
+    
+    const preloadPromises = clipEntries.map(([name, clip]) => {
+      return new Promise((resolve) => {
+        // If already sufficiently buffered, resolve immediately
+        if (clip.readyState >= 3) {
+          warmUpClip(clip, name);
+          resolve();
+          return;
+        }
+
+        const onCanPlay = () => {
+          clip.removeEventListener('canplay', onCanPlay);
+          warmUpClip(clip, name);
+          resolve();
+        };
+
+        clip.addEventListener('canplay', onCanPlay, { once: true });
+
+        // Trigger load if needed
+        if (clip.readyState < 1) {
+          clip.load();
+        }
+
+        // Fallback timeout - don't block forever
+        setTimeout(() => {
+          clip.removeEventListener('canplay', onCanPlay);
+          warmUpClip(clip, name);
+          resolve();
+        }, 5000);
+      });
+    });
+
+    return Promise.all(preloadPromises).then(() => {
+      // Warm up all clips after preload
+      warmUpAllClips();
+    });
+  };
+
   return {
     playOnce,
     playLoop,
@@ -392,5 +401,7 @@ export const createVideoRouter = ({ gsap, elements }) => {
     resetAnimStates,
     durationFor,
     hideCurrent,
+    preloadAllVideos,
+    warmUpAllClips,
   };
 };
