@@ -11,28 +11,23 @@ import { createSectionRouter } from '../animations/create_section_router.js';
 import { attachHoverEffects } from '../animations/attach_hover_effects.js';
 import { attachNavigation } from '../animations/attach_navigation.js';
 
-const DEBUG = false;
-const debugLog = (...args) => {
-  if (!DEBUG) {
-    return;
-  }
-
-  console.log('[mirage]', ...args);
-};
-
 const TEXT_SCRAMBLE = '$@%#&*+=-/?><~';
 
 export const initApp = () => {
+  // Register GSAP plugins
   const plugins = registerGsapPlugins(gsap);
   createCustomEases(plugins.CustomEase);
 
+  // Query DOM elements
   const elements = queryElements();
   const { splits, revertAll } = createTextSplits(plugins.SplitText);
 
+  // Create routers and animation systems
   const videoRouter = createVideoRouter({ gsap, elements });
   const resetters = createResetters({ gsap, elements, splits });
   const timelines = createTimelines({ gsap, elements, splits });
 
+  // Create the simplified section router
   const sectionRouter = createSectionRouter({
     gsap,
     Observer: plugins.Observer,
@@ -42,21 +37,24 @@ export const initApp = () => {
     videoRouter,
   });
 
+  // Attach hover effects
   const hoverCleanup = attachHoverEffects({
     gsap,
     elements,
     textScramble: TEXT_SCRAMBLE,
-    debugLog,
   });
 
+  // Attach navigation
   const navigationCleanup = attachNavigation({
     exploreButton: elements.exploreButton,
     goToSection: sectionRouter.goToSection,
   });
 
+  // Reset video states
   videoRouter.resetVideoStates?.();
   videoRouter.resetAnimStates?.();
 
+  // Reset all section states
   resetters.resetMintStates();
   resetters.resetEarnStates();
   resetters.resetTradeStates();
@@ -64,20 +62,22 @@ export const initApp = () => {
   resetters.resetCommunityStates();
   resetters.resetFooterStates();
 
+  // Set initial state
   sectionRouter.setInitialState();
 
-  // Start preload animation immediately for responsiveness
+  // Start preload animation
   timelines.preloadTl.play();
-  
-  // Preload all videos in background for seamless transitions
-  // The preload video plays first, giving time for other videos to buffer
+
+  // Preload videos in background
   videoRouter.preloadAllVideos?.();
-  
-  // Start the preload -> hero transition after a delay
+
+  // Start hero transition after preload
   gsap.delayedCall(1, () => videoRouter.playOnce?.('preload', 'heroLoop'));
 
+  // Ensure scroll position is at top
   gsap.set(window, { scrollTo: 0 });
 
+  // Cleanup function
   const cleanup = () => {
     revertAll();
 
@@ -92,4 +92,3 @@ export const initApp = () => {
 
   return cleanup;
 };
-

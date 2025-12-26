@@ -110,7 +110,7 @@ export const createVideoRouter = ({ gsap, elements }) => {
 
   /**
    * Warm up a clip - reset to frame 0 and pause, ready for instant playback.
-   * This is done in background without blocking.
+   * IMPORTANT: Always hide the clip first to prevent flashing frame 0.
    */
   const warmUpClip = (clip, name) => {
     if (!clip || warmClips.has(name)) {
@@ -122,6 +122,8 @@ export const createVideoRouter = ({ gsap, elements }) => {
       return;
     }
 
+    // CRITICAL: Hide clip BEFORE resetting to frame 0 to prevent flash
+    gsap.set(clip, { opacity: 0 });
     clip.pause();
     clip.currentTime = 0;
     warmClips.add(name);
@@ -167,8 +169,8 @@ export const createVideoRouter = ({ gsap, elements }) => {
   };
 
   /**
-   * Instant swap - shows new clip immediately, hides old clip.
-   * No waiting for decode - the video is already buffered.
+   * Instant swap - hides old clip, then shows new clip.
+   * Order is critical to prevent flash: hide first, show second.
    */
   const instantSwapTo = (name, seq) => {
     const clip = clips[name];
@@ -192,7 +194,12 @@ export const createVideoRouter = ({ gsap, elements }) => {
     const oldClip = currentClip;
     const oldClipName = oldClip ? getClipName(oldClip) : null;
 
-    // Check if clip is warm BEFORE marking as not warm
+    // STEP 1: Hide old clip FIRST to prevent overlap flash
+    if (oldClip && oldClip !== clip) {
+      hideAndWarmClip(oldClip, oldClipName);
+    }
+
+    // STEP 2: Prepare new clip
     const isWarm = warmClips.has(name);
     warmClips.delete(name);
 
@@ -201,16 +208,9 @@ export const createVideoRouter = ({ gsap, elements }) => {
       clip.currentTime = 0;
     }
 
-    // Start playing immediately
-    clip.play().catch(() => {});
-
-    // Instant opacity swap - synchronous, no waiting
+    // STEP 3: Show new clip and start playing
     gsap.set(clip, { opacity: 1 });
-
-    // Hide and warm the old clip
-    if (oldClip && oldClip !== clip) {
-      hideAndWarmClip(oldClip, oldClipName);
-    }
+    clip.play().catch(() => {});
 
     currentClip = clip;
     return clip;
